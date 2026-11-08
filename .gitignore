@@ -1,0 +1,16 @@
+[Bb]in/
+[Oo]bj/
+[Ll]og/
+[Ll]ogs/
+[Bb]uild/
+[Bb]uilds/
+*.suo
+*.user
+*.userosscache
+*.sln.docstates
+.vs/
+*.bak
+*.tmp
+*~
+.DS_Store
+Thumbs.db
