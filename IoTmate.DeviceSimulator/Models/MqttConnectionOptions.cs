@@ -6,5 +6,5 @@ namespace IoTmate.DeviceSimulator.Models
         int Port,
         bool UseTls,
         bool IgnoreCertificateErrors,
-        string DeviceSecret);
+        string SecretToken);
 }

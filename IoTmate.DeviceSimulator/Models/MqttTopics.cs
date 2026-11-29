@@ -13,11 +13,21 @@ namespace IoTmate.DeviceSimulator.Models
 
         public static string NormalizeMac(string macAddress)
         {
-            var characters = macAddress
-                .Where(char.IsLetterOrDigit)
-                .ToArray();
+            if (string.IsNullOrWhiteSpace(macAddress))
+            {
+                return string.Empty;
+            }
 
-            return new string(characters).ToUpperInvariant();
+            var normalized = new string(macAddress
+                .Where(character => character is not ':' and not '-' and not '.' and not ' ')
+                .ToArray());
+
+            if (normalized.Length != 12 || normalized.Any(character => !Uri.IsHexDigit(character)))
+            {
+                return string.Empty;
+            }
+
+            return normalized.ToUpperInvariant();
         }
     }
 }

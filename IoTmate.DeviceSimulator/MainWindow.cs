@@ -6,6 +6,7 @@ using System.Linq;
 using System.Text.Json;
 using System.Windows.Forms;
 using IoTmate.DeviceSimulator.Models;
+using IoTmate.DeviceSimulator.Services;
 
 namespace IoTmate.DeviceSimulator
 {
@@ -26,92 +27,149 @@ namespace IoTmate.DeviceSimulator
 
         private void LoadSavedDevices()
         {
+            var json = Properties.Settings.Default.SavedDevicesJson;
+            if (string.IsNullOrWhiteSpace(json))
+            {
+                return;
+            }
+
             try
             {
-                string json = Properties.Settings.Default.SavedDevicesJson;
-                if (string.IsNullOrWhiteSpace(json)) return;
+                var devices = JsonSerializer.Deserialize<List<SavedDevice>>(json) ?? [];
+                var migrated = false;
 
-                var devices = JsonSerializer.Deserialize<List<SavedDevice>>(json);
-                if (devices is not null && devices.Count > 0)
+                foreach (var device in devices)
                 {
-                    savedDevicesComboBox.SelectedIndexChanged -= SavedDevicesComboBox_SelectedIndexChanged;
-                    savedDevicesComboBox.DataSource = devices;
-                    savedDevicesComboBox.DisplayMember = "DeviceMacAddress";
-                    savedDevicesComboBox.SelectedIndex = -1;
-                    savedDevicesComboBox.SelectedIndexChanged += SavedDevicesComboBox_SelectedIndexChanged;
+                    var protectedSecret = DeviceCredentialProtector.ProtectIfNeeded(device.DeviceSecret);
+                    var protectedToken = DeviceCredentialProtector.ProtectIfNeeded(device.SecretToken);
+
+                    if (protectedSecret != device.DeviceSecret)
+                    {
+                        device.DeviceSecret = protectedSecret;
+                        migrated = true;
+                    }
+
+                    if (protectedToken != device.SecretToken)
+                    {
+                        device.SecretToken = protectedToken;
+                        migrated = true;
+                    }
                 }
+
+                if (migrated)
+                {
+                    try
+                    {
+                        Properties.Settings.Default.SavedDevicesJson = JsonSerializer.Serialize(devices);
+                        Properties.Settings.Default.Save();
+                    }
+                    catch (Exception ex)
+                    {
+                        AppendLog($"Nie udało się zabezpieczyć zapisanych poświadczeń: {ex.Message}");
+                    }
+                }
+
+                savedDevicesComboBox.SelectedIndexChanged -= SavedDevicesComboBox_SelectedIndexChanged;
+                savedDevicesComboBox.DataSource = devices;
+                savedDevicesComboBox.DisplayMember = nameof(SavedDevice.DeviceMacAddress);
+                savedDevicesComboBox.SelectedIndex = -1;
+                savedDevicesComboBox.SelectedIndexChanged += SavedDevicesComboBox_SelectedIndexChanged;
             }
-            catch (Exception)
+            catch (Exception ex)
             {
+                AppendLog($"Nie udało się wczytać zapisanych urządzeń: {ex.Message}");
             }
         }
 
         private void SavedDevicesComboBox_SelectedIndexChanged(object? sender, EventArgs e)
         {
-            if (savedDevicesComboBox.SelectedItem is SavedDevice selected)
+            if (savedDevicesComboBox.SelectedItem is not SavedDevice selected)
             {
+                return;
+            }
+
+            try
+            {
+                _simulator.ClearSession();
+                var deviceSecret = DeviceCredentialProtector.UnprotectOrLegacy(selected.DeviceSecret);
+                var secretToken = DeviceCredentialProtector.UnprotectOrLegacy(selected.SecretToken);
                 macTextBox.Text = selected.DeviceMacAddress;
-                deviceSecretTextBox.Text = selected.DeviceSecret;
+                deviceSecretTextBox.Text = deviceSecret;
                 deviceTypeComboBox.SelectedIndex = selected.DeviceType == DeviceType.PowerStrip ? 1 : 0;
 
-                if (!string.IsNullOrWhiteSpace(selected.SecretToken))
+                if (!string.IsNullOrWhiteSpace(secretToken))
                 {
                     _simulator.SetExistingSession(new DeviceSession
                     {
                         MacAddress = selected.DeviceMacAddress,
-                        SecretToken = selected.SecretToken,
+                        SecretToken = secretToken,
                         DeviceType = selected.DeviceType
                     });
 
-                    tokenStatusLabel.Text = $"Backend: token {MaskSecret(selected.SecretToken)}";
+                    tokenStatusLabel.Text = $"Backend: token {MaskSecret(secretToken)}";
                 }
                 else
                 {
-                    tokenStatusLabel.Text = "Backend: no token";
+                    tokenStatusLabel.Text = "Backend: brak tokenu";
                 }
+            }
+            catch (Exception ex)
+            {
+                tokenStatusLabel.Text = "Backend: nie można odczytać poświadczeń";
+                AppendLog($"Nie udało się odszyfrować poświadczeń urządzenia: {ex.Message}");
             }
         }
 
-        private void SaveDeviceToSettings(string mac, string secretToken, DeviceType type)
+        private void SaveDeviceToSettings(string mac, string deviceSecret, string secretToken, DeviceType type)
         {
-            List<SavedDevice> devices = new();
+            var devices = new List<SavedDevice>();
+            var json = Properties.Settings.Default.SavedDevicesJson;
 
-            string json = Properties.Settings.Default.SavedDevicesJson;
             if (!string.IsNullOrWhiteSpace(json))
             {
                 try
                 {
-                    devices = JsonSerializer.Deserialize<List<SavedDevice>>(json) ?? new();
+                    devices = JsonSerializer.Deserialize<List<SavedDevice>>(json) ?? [];
                 }
-                catch
+                catch (JsonException ex)
                 {
+                    AppendLog($"Nie udało się odczytać zapisanych urządzeń: {ex.Message}");
+                    return;
                 }
             }
 
-            string hardwareSecret = deviceSecretTextBox.Text.Trim();
+            try
+            {
+                var protectedSecret = DeviceCredentialProtector.Protect(deviceSecret);
+                var protectedToken = DeviceCredentialProtector.Protect(secretToken);
+                var existing = devices.FirstOrDefault(device =>
+                    string.Equals(device.DeviceMacAddress, mac, StringComparison.OrdinalIgnoreCase));
 
-            var existing = devices.FirstOrDefault(d => d.DeviceMacAddress.Equals(mac, StringComparison.OrdinalIgnoreCase));
-            if (existing is not null)
-            {
-                existing.DeviceSecret = hardwareSecret;
-                existing.SecretToken = secretToken;
-                existing.DeviceType = type;
-            }
-            else
-            {
-                devices.Add(new SavedDevice
+                if (existing is null)
                 {
-                    DeviceMacAddress = mac,
-                    DeviceSecret = hardwareSecret,
-                    SecretToken = secretToken,
-                    DeviceType = type
-                });
+                    devices.Add(new SavedDevice
+                    {
+                        DeviceMacAddress = mac,
+                        DeviceSecret = protectedSecret,
+                        SecretToken = protectedToken,
+                        DeviceType = type
+                    });
+                }
+                else
+                {
+                    existing.DeviceSecret = protectedSecret;
+                    existing.SecretToken = protectedToken;
+                    existing.DeviceType = type;
+                }
+
+                Properties.Settings.Default.SavedDevicesJson = JsonSerializer.Serialize(devices);
+                Properties.Settings.Default.Save();
+                LoadSavedDevices();
             }
-
-            Properties.Settings.Default.SavedDevicesJson = JsonSerializer.Serialize(devices);
-            Properties.Settings.Default.Save();
-
-            LoadSavedDevices();
+            catch (Exception ex)
+            {
+                AppendLog($"Nie udało się zapisać urządzenia lokalnie: {ex.Message}");
+            }
         }
 
         private void SensorTabButton_Click(object? sender, EventArgs e)

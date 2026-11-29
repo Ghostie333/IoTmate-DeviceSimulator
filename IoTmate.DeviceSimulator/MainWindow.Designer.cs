@@ -210,7 +210,7 @@
             subtitleLabel.Name = "subtitleLabel";
             subtitleLabel.Size = new Size(746, 24);
             subtitleLabel.TabIndex = 1;
-            subtitleLabel.Text = "Zaawansowany symulator urządzeń IoT · REST API + MQTT";
+            subtitleLabel.Text = "Symulator urządzeń IoT";
             subtitleLabel.TextAlign = ContentAlignment.MiddleLeft;
             // 
             // statusLayout
@@ -414,6 +414,7 @@
             tlsCheckBox.TabIndex = 0;
             tlsCheckBox.Text = "TLS";
             tlsCheckBox.UseVisualStyleBackColor = true;
+            tlsCheckBox.CheckedChanged += TlsCheckBox_CheckedChanged;
             // 
             // ignoreCertCheckBox
             // 
@@ -885,7 +886,7 @@
             intervalNumeric.Name = "intervalNumeric";
             intervalNumeric.Size = new Size(150, 23);
             intervalNumeric.TabIndex = 5;
-            intervalNumeric.Value = new decimal(new int[] { 5000, 0, 0, 0 });
+            intervalNumeric.Value = new decimal(new int[] { 2000, 0, 0, 0 });
             intervalNumeric.ValueChanged += IntervalNumeric_ValueChanged;
             // 
             // autoPublishCheckBox
@@ -1092,7 +1093,7 @@
             heartbeatNumeric.Name = "heartbeatNumeric";
             heartbeatNumeric.Size = new Size(150, 23);
             heartbeatNumeric.TabIndex = 1;
-            heartbeatNumeric.Value = new decimal(new int[] { 15000, 0, 0, 0 });
+            heartbeatNumeric.Value = new decimal(new int[] { 2000, 0, 0, 0 });
             heartbeatNumeric.ValueChanged += HeartbeatNumeric_ValueChanged;
             // 
             // lastCommandLabel
@@ -1352,7 +1353,6 @@
         private Label payloadPreviewLabel;
         private FlowLayoutPanel publishReadingLayout;
         private Button publishReadingButton;
-        private Panel panel1;
         private Panel stripPanel;
         private TableLayoutPanel stripLayout;
         private TableLayoutPanel relaysLayout;

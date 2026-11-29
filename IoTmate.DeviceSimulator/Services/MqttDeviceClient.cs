@@ -1,226 +1,249 @@
 using IoTmate.DeviceSimulator.Models;
 using MQTTnet;
-using System;
-using System.Collections.Generic;
-using System.Text;
+using MQTTnet.Protocol;
 using System.Text.Json;
-using System.Threading;
-using System.Threading.Tasks;
 
 namespace IoTmate.DeviceSimulator.Services
 {
-    public class MqttDeviceClient : IMqttDeviceClient
+    public sealed class MqttDeviceClient : IMqttDeviceClient
     {
-        public MqttClientFactory ClientFactory { get; } = new();
+        private readonly MqttClientFactory _clientFactory = new();
+        private IMqttClient? _client;
+        private string _macAddress = string.Empty;
 
-        public IMqttClient? Client { get; protected set; }
-
-        public bool IsConnected => Client?.IsConnected == true;
+        public bool IsConnected => _client?.IsConnected == true;
 
         public event EventHandler<MqttConnectionStatusChangedEventArgs>? ConnectionStatusChanged;
 
         public event EventHandler<RelayCommand>? CommandReceived;
 
-        private string _macAddress = string.Empty;
-
         public async Task ConnectAsync(MqttConnectionOptions options, CancellationToken cancellationToken = default)
         {
-            if (Client is not null && Client.IsConnected)
+            ArgumentNullException.ThrowIfNull(options);
+
+            if (IsConnected)
             {
                 return;
             }
 
-            _macAddress = options.MacAddress;
-            string topicStatus = $"devices/{_macAddress}/status";
+            var macAddress = MqttTopics.NormalizeMac(options.MacAddress);
+            if (macAddress.Length == 0)
+            {
+                throw new ArgumentException("MAC musi zawierać 12 cyfr szesnastkowych.", nameof(options));
+            }
 
-            Client = ClientFactory.CreateMqttClient();
+            if (string.IsNullOrWhiteSpace(options.Host))
+            {
+                throw new ArgumentException("Adres brokera MQTT jest wymagany.", nameof(options));
+            }
 
-            var factoryOptionsBuilder = new MqttClientOptionsBuilder()
-                .WithTcpServer(options.Host, options.Port)
-                .WithCredentials(options.MacAddress, options.DeviceSecret)
-                .WithClientId($"simulator_{_macAddress}")
-                .WithKeepAlivePeriod(TimeSpan.FromSeconds(60))
-                .WithWillTopic(topicStatus)
-                .WithWillPayload(Encoding.UTF8.GetBytes("{\"online\":false}"))
+            if (options.Port is < 1 or > 65535)
+            {
+                throw new ArgumentOutOfRangeException(nameof(options), "Port MQTT musi być w zakresie 1–65535.");
+            }
+
+            if (string.IsNullOrWhiteSpace(options.SecretToken))
+            {
+                throw new ArgumentException("Token urządzenia jest wymagany.", nameof(options));
+            }
+
+            if (_client is not null)
+            {
+                _client.Dispose();
+                _client = null;
+            }
+
+            _macAddress = macAddress;
+            var client = _clientFactory.CreateMqttClient();
+            _client = client;
+
+            client.ApplicationMessageReceivedAsync += HandleIncomingMessageAsync;
+            client.ConnectedAsync += _ =>
+            {
+                OnConnectionStatusChanged(new MqttConnectionStatusChangedEventArgs(true));
+                return Task.CompletedTask;
+            };
+            client.DisconnectedAsync += args =>
+            {
+                OnConnectionStatusChanged(new MqttConnectionStatusChangedEventArgs(false, args.ReasonString));
+                return Task.CompletedTask;
+            };
+
+            var optionsBuilder = new MqttClientOptionsBuilder()
+                .WithTcpServer(options.Host.Trim(), options.Port)
+                .WithCredentials(macAddress, options.SecretToken)
+                .WithClientId(macAddress)
+                .WithKeepAlivePeriod(TimeSpan.FromSeconds(15))
+                .WithWillTopic(MqttTopics.Status(macAddress))
+                .WithWillPayload(MqttTopics.OfflinePayload)
                 .WithWillRetain(true)
-                .WithWillQualityOfServiceLevel(MQTTnet.Protocol.MqttQualityOfServiceLevel.AtLeastOnce);
+                .WithWillQualityOfServiceLevel(MqttQualityOfServiceLevel.AtLeastOnce);
 
             if (options.UseTls)
             {
-                factoryOptionsBuilder.WithTlsOptions(new MQTTnet.MqttClientTlsOptions
+                optionsBuilder.WithTlsOptions(tlsOptions =>
                 {
-                    UseTls = true,
-                    AllowUntrustedCertificates = true,
-                    IgnoreCertificateChainErrors = true,
-                    IgnoreCertificateRevocationErrors = true,
-                    CertificateValidationHandler = _ => true
+                    tlsOptions.UseTls();
+                    if (options.IgnoreCertificateErrors)
+                    {
+                        tlsOptions
+                            .WithAllowUntrustedCertificates(true)
+                            .WithIgnoreCertificateChainErrors(true)
+                            .WithIgnoreCertificateRevocationErrors(true)
+                            .WithCertificateValidationHandler(_ => true);
+                    }
                 });
             }
 
-            Client.ApplicationMessageReceivedAsync += HandleIncomingMessageAsync;
-            Client.ConnectedAsync += async args =>
+            try
             {
-                OnConnectionStatusChanged(new MqttConnectionStatusChangedEventArgs(true));
-                await Task.CompletedTask;
-            };
-            Client.DisconnectedAsync += async args =>
+                var result = await client.ConnectAsync(optionsBuilder.Build(), cancellationToken);
+                if (result.ResultCode != MqttClientConnectResultCode.Success)
+                {
+                    throw new InvalidOperationException($"Połączenie MQTT nie powiodło się: {result.ResultCode}.");
+                }
+            }
+            catch
             {
-                OnConnectionStatusChanged(new MqttConnectionStatusChangedEventArgs(false));
-                await Task.CompletedTask;
-            };
-
-            var connectResult = await Client.ConnectAsync(factoryOptionsBuilder.Build(), cancellationToken);
-            if (connectResult.ResultCode != MqttClientConnectResultCode.Success)
-            {
-                throw new InvalidOperationException($"MQTT connection failed with code {connectResult.ResultCode}");
+                _client = null;
+                client.Dispose();
+                throw;
             }
         }
 
         public async Task DisconnectAsync(CancellationToken cancellationToken = default)
         {
-            if (Client is null || !Client.IsConnected)
+            if (_client is null || !_client.IsConnected)
             {
                 return;
             }
 
-            string topicStatus = $"devices/{_macAddress}/status";
-            var offlineMessage = new MqttApplicationMessageBuilder()
-                .WithTopic(topicStatus)
-                .WithPayload("{\"online\":false}")
+            try
+            {
+                await PublishStatusAsync(_macAddress, false, cancellationToken);
+            }
+            finally
+            {
+                if (_client.IsConnected)
+                {
+                    await _client.DisconnectAsync(new MqttClientDisconnectOptions(), cancellationToken);
+                }
+            }
+        }
+
+        public Task PublishStatusAsync(string macAddress, bool online, CancellationToken cancellationToken = default)
+        {
+            var message = new MqttApplicationMessageBuilder()
+                .WithTopic(MqttTopics.Status(macAddress))
+                .WithPayload(online ? MqttTopics.OnlinePayload : MqttTopics.OfflinePayload)
+                .WithQualityOfServiceLevel(MqttQualityOfServiceLevel.AtLeastOnce)
                 .WithRetainFlag(true)
                 .Build();
 
-            await Client.PublishAsync(offlineMessage, cancellationToken);
-            await Client.DisconnectAsync(new MqttClientDisconnectOptions(), cancellationToken);
+            return PublishAsync(message, cancellationToken);
         }
 
-        public async Task PublishStatusAsync(string macAddress, bool online, CancellationToken cancellationToken = default)
+        public Task PublishSensorReadingAsync(string macAddress, SensorReading reading, CancellationToken cancellationToken = default)
         {
-            if (Client is null || !Client.IsConnected) return;
-
-            string topicStatus = $"devices/{macAddress}/status";
-            string payload = online ? "{\"online\":true}" : "{\"online\":false}";
+            ArgumentNullException.ThrowIfNull(reading);
 
             var message = new MqttApplicationMessageBuilder()
-                .WithTopic(topicStatus)
-                .WithPayload(payload)
-                .WithRetainFlag(true)
-                .Build();
-
-            await Client.PublishAsync(message, cancellationToken);
-        }
-
-        public async Task PublishSensorReadingAsync(string macAddress, SensorReading reading, CancellationToken cancellationToken = default)
-        {
-            if (Client is null || !Client.IsConnected) return;
-
-            string topicState = $"devices/{macAddress}/state";
-            string payload = JsonSerializer.Serialize(reading);
-
-            var message = new MqttApplicationMessageBuilder()
-                .WithTopic(topicState)
-                .WithPayload(payload)
+                .WithTopic(MqttTopics.State(macAddress))
+                .WithPayload(JsonSerializer.Serialize(reading))
                 .WithRetainFlag(false)
                 .Build();
 
-            await Client.PublishAsync(message, cancellationToken);
+            return PublishAsync(message, cancellationToken);
         }
 
-        public async Task PublishRelayStateAsync(string macAddress, IReadOnlyList<bool> outletStates, CancellationToken cancellationToken = default)
+        public Task PublishRelayStateAsync(string macAddress, IReadOnlyList<bool> outletStates, CancellationToken cancellationToken = default)
         {
-            if (Client is null || !Client.IsConnected) return;
-
-            string topicState = $"devices/{macAddress}/state";
-
-            string payload = JsonSerializer.Serialize(outletStates);
+            ArgumentNullException.ThrowIfNull(outletStates);
+            if (outletStates.Count != 4)
+            {
+                throw new ArgumentException("A power strip must contain exactly four outlet states.", nameof(outletStates));
+            }
 
             var message = new MqttApplicationMessageBuilder()
-                .WithTopic(topicState)
-                .WithPayload(payload)
+                .WithTopic(MqttTopics.State(macAddress))
+                .WithPayload(JsonSerializer.Serialize(outletStates))
                 .WithRetainFlag(true)
                 .Build();
 
-            await Client.PublishAsync(message, cancellationToken);
+            return PublishAsync(message, cancellationToken);
         }
 
         public async Task SubscribeToCommandsAsync(string macAddress, CancellationToken cancellationToken = default)
         {
-            if (Client is null || !Client.IsConnected) return;
+            EnsureConnected();
 
-            string topicCommand = $"devices/{macAddress}/command";
-            var subscribeOptions = new MqttClientSubscribeOptionsBuilder()
-                .WithTopicFilter(topicCommand, MQTTnet.Protocol.MqttQualityOfServiceLevel.AtLeastOnce)
+            var options = new MqttClientSubscribeOptionsBuilder()
+                .WithTopicFilter(MqttTopics.Command(macAddress), MqttQualityOfServiceLevel.AtLeastOnce)
                 .Build();
 
-            await Client.SubscribeAsync(subscribeOptions, cancellationToken);
+            await _client!.SubscribeAsync(options, cancellationToken);
         }
 
         public async ValueTask DisposeAsync()
         {
-            if (Client is not null)
+            if (_client is null)
             {
-                if (Client.IsConnected)
+                return;
+            }
+
+            var client = _client;
+            try
+            {
+                if (client.IsConnected)
                 {
-                    await Client.DisconnectAsync();
+                    await DisconnectAsync();
                 }
-                Client.Dispose();
-                Client = null;
+            }
+            finally
+            {
+                client.Dispose();
+                _client = null;
             }
         }
 
-        protected virtual void OnConnectionStatusChanged(MqttConnectionStatusChangedEventArgs e)
+        private void OnConnectionStatusChanged(MqttConnectionStatusChangedEventArgs e)
         {
             ConnectionStatusChanged?.Invoke(this, e);
         }
 
-        protected virtual void OnCommandReceived(RelayCommand command)
+        private void OnCommandReceived(RelayCommand command)
         {
             CommandReceived?.Invoke(this, command);
         }
 
+        private Task PublishAsync(MqttApplicationMessage message, CancellationToken cancellationToken)
+        {
+            EnsureConnected();
+            return _client!.PublishAsync(message, cancellationToken);
+        }
+
+        private void EnsureConnected()
+        {
+            if (_client is null || !_client.IsConnected)
+            {
+                throw new InvalidOperationException("Klient MQTT nie jest połączony.");
+            }
+        }
+
         private Task HandleIncomingMessageAsync(MqttApplicationMessageReceivedEventArgs args)
         {
-            string topic = args.ApplicationMessage.Topic;
-            string payload = args.ApplicationMessage.ConvertPayloadToString();
-
-            if (topic.EndsWith("/command"))
+            if (args.ApplicationMessage.Topic != MqttTopics.Command(_macAddress))
             {
-                ParseAndDispatchCommand(payload);
+                return Task.CompletedTask;
+            }
+
+            var payload = args.ApplicationMessage.ConvertPayloadToString();
+            if (RelayCommand.TryParse(payload, out var command) && command is not null)
+            {
+                OnCommandReceived(command);
             }
 
             return Task.CompletedTask;
-        }
-
-        private void ParseAndDispatchCommand(string payload)
-        {
-            bool requestedState;
-            string relayPart;
-
-            if (payload.StartsWith("ON_", StringComparison.OrdinalIgnoreCase))
-            {
-                requestedState = true;
-                relayPart = payload[3..];
-            }
-            else if (payload.StartsWith("OFF_", StringComparison.OrdinalIgnoreCase))
-            {
-                requestedState = false;
-                relayPart = payload[4..];
-            }
-            else
-            {
-                return;
-            }
-
-            if (relayPart.Length != 1 || !char.IsDigit(relayPart[0]))
-            {
-                return;
-            }
-
-            int outletNum = relayPart[0] - '0';
-            if (outletNum >= 1 && outletNum <= 16)
-            {
-                OnCommandReceived(new RelayCommand(outletNum, requestedState));
-            }
         }
     }
 }

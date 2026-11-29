@@ -23,9 +23,11 @@ namespace IoTmate.DeviceSimulator
             _simulator.GetSensorValuesDelegate = () => ((double)temperatureNumeric.Value, (double)humidityNumeric.Value);
 
             _simulator.ConfigureTimers((int)intervalNumeric.Value, (int)heartbeatNumeric.Value);
+            _simulator.SetAutoSensorPublishing(autoPublishCheckBox.Checked);
 
             deviceTypeComboBox.SelectedIndex = 0;
             disconnectButton.Enabled = false;
+            ignoreCertCheckBox.Enabled = tlsCheckBox.Checked;
         }
 
         private async void ConnectButton_Click(object? sender, EventArgs e)
@@ -33,7 +35,7 @@ namespace IoTmate.DeviceSimulator
             try
             {
                 var host = mqttHostTextBox.Text.Trim();
-                if (host.Length == 0) throw new InvalidOperationException("Provide MQTT host");
+                if (host.Length == 0) throw new InvalidOperationException("Podaj adres brokera MQTT.");
 
                 await _simulator.ConnectAndStartAsync(
                     host,
@@ -46,7 +48,7 @@ namespace IoTmate.DeviceSimulator
             }
             catch (Exception ex)
             {
-                AppendLog($"MQTT: connection error — {ex.Message}");
+                AppendLog($"MQTT: błąd połączenia — {ex.Message}");
             }
         }
 
@@ -58,7 +60,7 @@ namespace IoTmate.DeviceSimulator
             }
             catch (Exception ex)
             {
-                AppendLog($"MQTT: disconnect error — {ex.Message}");
+                AppendLog($"MQTT: błąd rozłączania — {ex.Message}");
             }
         }
 
@@ -67,12 +69,12 @@ namespace IoTmate.DeviceSimulator
             try
             {
                 var mac = MqttTopics.NormalizeMac(macTextBox.Text);
-                if (mac.Length != 12) throw new InvalidOperationException("MAC must be 12 characters");
+                if (mac.Length != 12) throw new InvalidOperationException("MAC musi zawierać 12 cyfr szesnastkowych.");
 
                 var secret = deviceSecretTextBox.Text.Trim();
-                if (secret.Length == 0) throw new InvalidOperationException("Provide hardware secret");
+                if (secret.Length == 0) throw new InvalidOperationException("Podaj sekret sprzętowy.");
 
-                tokenStatusLabel.Text = "Backend: registering...";
+                tokenStatusLabel.Text = "Backend: rejestracja...";
 
                 int? outletsCount = SelectedDeviceType == DeviceType.PowerStrip ? 4 : null;
                 var session = await _simulator.RegisterDeviceAsync(
@@ -84,15 +86,15 @@ namespace IoTmate.DeviceSimulator
                 );
 
                 tokenStatusLabel.Text = $"Backend: token {MaskSecret(session.SecretToken)}";
-                SaveDeviceToSettings(session.MacAddress, session.SecretToken, session.DeviceType);
+                SaveDeviceToSettings(session.MacAddress, secret, session.SecretToken, session.DeviceType);
 
                 if (session.DeviceType == DeviceType.PowerStrip) ShowStripTab();
                 else ShowSensorTab();
             }
             catch (Exception ex)
             {
-                tokenStatusLabel.Text = "Backend: registration error";
-                AppendLog($"REST: error — {ex.Message}");
+                tokenStatusLabel.Text = "Backend: błąd rejestracji";
+                AppendLog($"REST: błąd — {ex.Message}");
             }
         }
 
@@ -104,14 +106,19 @@ namespace IoTmate.DeviceSimulator
             }
             catch (Exception ex)
             {
-                AppendLog($"MQTT: disconnect error — {ex.Message}");
+                AppendLog($"MQTT: błąd rozłączania — {ex.Message}");
             }
             finally
             {
                 _simulator.ClearSession();
+                savedDevicesComboBox.SelectedIndex = -1;
+                macTextBox.Clear();
                 deviceSecretTextBox.Clear();
-                tokenStatusLabel.Text = "Backend: no token";
-                lastCommandLabel.Text = "Last command: ";
+                deviceTypeComboBox.SelectedIndex = 0;
+                tokenStatusLabel.Text = "Backend: brak tokenu";
+                lastCommandLabel.Text = "Ostatnia komenda: —";
+                ShowSensorTab();
+                AppendLog("Dane urządzenia wyczyszczone.");
             }
         }
 
@@ -123,7 +130,7 @@ namespace IoTmate.DeviceSimulator
             }
             catch (Exception ex)
             {
-                AppendLog($"MQTT: publish error — {ex.Message}");
+                AppendLog($"MQTT: błąd publikacji — {ex.Message}");
             }
         }
 
@@ -132,11 +139,11 @@ namespace IoTmate.DeviceSimulator
             try
             {
                 await _simulator.PublishRelaysManuallyAsync(CurrentRelayStates());
-                AppendLog($"MQTT: state {FormatRelayStates()}");
+                AppendLog($"MQTT: stan {FormatRelayStates()}");
             }
             catch (Exception ex)
             {
-                AppendLog($"MQTT: publish error — {ex.Message}");
+                AppendLog($"MQTT: błąd publikacji — {ex.Message}");
             }
         }
 
@@ -144,16 +151,21 @@ namespace IoTmate.DeviceSimulator
         {
             RunOnUiThread(() =>
             {
-                connectionStatusLabel.Text = isConnected ? "MQTT: connected" : "MQTT: disconnected";
+                connectionStatusLabel.Text = isConnected ? "MQTT: połączono" : "MQTT: rozłączono";
                 connectionStatusLabel.ForeColor = isConnected
                     ? Color.FromArgb(74, 222, 128)
                     : Color.FromArgb(248, 113, 113);
 
                 connectButton.Enabled = !isConnected;
                 disconnectButton.Enabled = isConnected;
+                savedDevicesComboBox.Enabled = !isConnected;
+                macTextBox.Enabled = !isConnected;
+                deviceSecretTextBox.Enabled = !isConnected;
+                deviceTypeComboBox.Enabled = !isConnected;
+                registerButton.Enabled = !isConnected;
 
-                if (isConnected) AppendLog("MQTT: connected");
-                else AppendLog("MQTT: disconnected");
+                if (isConnected) AppendLog("MQTT: połączono");
+                else AppendLog("MQTT: rozłączono");
             });
         }
 
@@ -164,12 +176,12 @@ namespace IoTmate.DeviceSimulator
                 var outlet = GetRelayCheckBox(command.OutletNumber);
                 if (outlet is null)
                 {
-                    AppendLog($"MQTT: unknown outlet {command.OutletNumber}");
+                    AppendLog($"MQTT: nieznane gniazdo {command.OutletNumber}");
                     return;
                 }
 
                 outlet.Checked = command.IsOn;
-                lastCommandLabel.Text = $"Last command: {command}";
+                lastCommandLabel.Text = $"Ostatnia komenda: {command}";
                 AppendLog($"MQTT ← {command}");
             });
         }
@@ -190,7 +202,19 @@ namespace IoTmate.DeviceSimulator
             else ShowSensorTab();
         }
 
-        private void AutoPublishCheckBox_CheckedChanged(object? sender, EventArgs e) { }
+        private void AutoPublishCheckBox_CheckedChanged(object? sender, EventArgs e)
+        {
+            _simulator.SetAutoSensorPublishing(autoPublishCheckBox.Checked);
+        }
+
+        private void TlsCheckBox_CheckedChanged(object? sender, EventArgs e)
+        {
+            ignoreCertCheckBox.Enabled = tlsCheckBox.Checked;
+            if (!tlsCheckBox.Checked)
+            {
+                ignoreCertCheckBox.Checked = false;
+            }
+        }
 
         private bool[] CurrentRelayStates() =>
         [
@@ -227,10 +251,45 @@ namespace IoTmate.DeviceSimulator
             else action();
         }
 
-        protected override void OnFormClosed(FormClosedEventArgs e)
+        private bool _shutdownStarted;
+        private bool _shutdownCompleted;
+
+        protected override void OnFormClosing(FormClosingEventArgs e)
         {
-            _ = _simulator.DisposeAsync();
-            base.OnFormClosed(e);
+            if (_shutdownCompleted)
+            {
+                base.OnFormClosing(e);
+                return;
+            }
+
+            e.Cancel = true;
+            base.OnFormClosing(e);
+
+            if (!_shutdownStarted)
+            {
+                _shutdownStarted = true;
+                _ = CloseAfterShutdownAsync();
+            }
+        }
+
+        private async Task CloseAfterShutdownAsync()
+        {
+            try
+            {
+                await _simulator.DisposeAsync();
+            }
+            catch (Exception ex)
+            {
+                AppendLog($"Błąd zamykania symulatora: {ex.Message}");
+            }
+            finally
+            {
+                _shutdownCompleted = true;
+                if (!IsDisposed)
+                {
+                    BeginInvoke(new Action(Close));
+                }
+            }
         }
     }
 }
