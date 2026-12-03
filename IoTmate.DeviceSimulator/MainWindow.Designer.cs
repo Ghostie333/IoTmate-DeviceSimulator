@@ -334,7 +334,7 @@
             backendUrlTextBox.Name = "backendUrlTextBox";
             backendUrlTextBox.Size = new Size(422, 23);
             backendUrlTextBox.TabIndex = 1;
-            backendUrlTextBox.Text = "http://192.168.0.118:7070";
+            backendUrlTextBox.Text = "https://api.iotmate.date";
             // 
             // mqttHostLabel
             // 
@@ -359,7 +359,7 @@
             mqttHostTextBox.Name = "mqttHostTextBox";
             mqttHostTextBox.Size = new Size(422, 23);
             mqttHostTextBox.TabIndex = 3;
-            mqttHostTextBox.Text = "192.168.0.118";
+            mqttHostTextBox.Text = "mqtt.iotmate.date";
             // 
             // mqttPortLabel
             // 
